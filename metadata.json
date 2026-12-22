@@ -1,0 +1,6 @@
+{
+  "name": "BIRAP-001 Architecture Workspace",
+  "description": "Engineering blueprint and architectural documentation workspace for the Banking Intelligence & Risk Analytics Platform (v1.0).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

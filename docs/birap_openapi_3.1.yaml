@@ -1,0 +1,654 @@
+openapi: 3.1.0
+info:
+  title: "BIRAP-001: Banking Intelligence & Risk Analytics Platform"
+  version: 1.0.0
+  description: "Production OpenAPI 3.1 contracts for BIRAP-001. Advisory analytics only: no payment execution, no auto-freeze, no raw PIN/CVV storage."
+servers:
+  - url: https://birap.internal.bank.in
+    description: India Primary Region (ap-south-1 Mumbai)
+security:
+  - oauth2Bearer: []
+paths:
+  /api/v1/customers:
+    get:
+      operationId: listCustomers
+      tags: [Customers]
+      summary: List golden-record Customer 360 profiles
+      description: Returns a cursor-paginated directory of deduplicated customer profiles filtered by branch, KYC risk band, or behavioral segment. Masked PII is applied dynamically based on caller RBAC role.
+      x-birap-release: R2
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Cursor
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 120 req/min per token
+      security:
+        - oauth2Bearer: [customers:read]
+      parameters:
+        - name: branch_id
+          in: query
+          required: false
+          description: Filter by home branch code
+          schema:
+            type: string
+            example: BRN-MUM-0042
+        - name: segment_code
+          in: query
+          required: false
+          description: Gold behavioral cohort filter
+          schema:
+            type: string
+            example: AFFLUENT_SALARIED
+        - name: kyc_risk_band
+          in: query
+          required: false
+          description: "LOW | MEDIUM | HIGH"
+          schema:
+            type: string
+            example: MEDIUM
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor token for next page
+          schema:
+            type: string
+            example: eyJpZCI6IkNVU1QtMTAwMiJ9
+        - name: limit
+          in: query
+          required: false
+          description: Page size (default 25, max 100)
+          schema:
+            type: integer
+            example: 25
+      responses:
+        '200':
+          description: Paginated customer summary list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerPageResponse'
+        '403':
+          description: "Missing customers:read scope or branch RLS denial"
+  /api/v1/customers/{id}:
+    get:
+      operationId: getCustomerById
+      tags: [Customers]
+      summary: Retrieve consolidated Customer 360 record
+      description: Fetches a single customer golden record joined with linked accounts, tokenized card metadata, active loans, KYC state, and DPDP consent reference.
+      x-birap-release: R2
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: None
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 240 req/min per token
+      security:
+        - oauth2Bearer: [customers:read]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Canonical customer_id
+          schema:
+            type: string
+            example: CUST-8F92A41C0029
+        - name: include
+          in: query
+          required: false
+          description: "Comma-separated sub-resources: accounts,cards,loans"
+          schema:
+            type: string
+            example: accounts,cards,loans
+      responses:
+        '200':
+          description: Full Customer 360 record with tokenized identifiers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerDetailResponse'
+        '404':
+          description: Customer not found
+  /api/v1/transactions:
+    get:
+      operationId: listTransactions
+      tags: [Transactions]
+      summary: Query canonical 15-field transaction ledger
+      description: Cursor-paginated historical and near-real-time transaction query backed by partitioned Silver store. Requires bounded date range (max 90 days per call) to protect query SLAs.
+      x-birap-release: R1
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Cursor
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 180 req/min per token
+      security:
+        - oauth2Bearer: [txns:read]
+      parameters:
+        - name: account_id
+          in: query
+          required: false
+          description: Filter by account identifier
+          schema:
+            type: string
+            example: ACC-2026-88410293
+        - name: customer_id
+          in: query
+          required: false
+          description: Filter by golden customer_id
+          schema:
+            type: string
+            example: CUST-8F92A41C0029
+        - name: channel
+          in: query
+          required: false
+          description: "UPI | IMPS | NEFT | RTGS | POS | ATM | CARD_ONLINE"
+          schema:
+            type: string
+            example: UPI
+        - name: from_ts
+          in: query
+          required: true
+          description: ISO-8601 start timestamp
+          schema:
+            type: string
+            example: "2026-12-15T00:00:00Z"
+        - name: to_ts
+          in: query
+          required: true
+          description: ISO-8601 end timestamp (<= 90d window)
+          schema:
+            type: string
+            example: "2026-12-22T23:59:59Z"
+        - name: cursor
+          in: query
+          required: false
+          description: Pagination cursor
+          schema:
+            type: string
+            example: eyJ0cyI6IjIwMjYtMTItMjJUMDk6MDA6MDBaIn0=
+      responses:
+        '200':
+          description: Paginated transaction events
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionPageResponse'
+        '400':
+          description: Date range missing or exceeds 90 days
+  /api/v1/transactions/events:
+    post:
+      operationId: ingestTransactionEvent
+      tags: [Transactions]
+      summary: Ingest real-time transaction event into streaming bus
+      description: High-throughput idempotent ingestion endpoint accepting canonical 14-field payloads (server appends ingestion_timestamp) from CBS/Switches. Rejects any payload containing restricted keys (pin, cvv, password, otp).
+      x-birap-release: R1
+      x-birap-sla: p95 <= 5s (end-to-end Bronze commit)
+      x-birap-pagination: None
+      x-birap-idempotency-required: true
+      x-birap-rate-limit: 1,500 req/sec burst per switch principal
+      security:
+        - oauth2Bearer: [txns:write]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Unique dedupe key (matches transaction_id + source_system)
+          schema:
+            type: string
+            example: "UPI_SWITCH:TXN-20261222-UPI-99401822"
+        - name: X-Source-System
+          in: header
+          required: true
+          description: Registered mTLS producer identity
+          schema:
+            type: string
+            example: UPI_SWITCH
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionEventIngestRequest'
+      responses:
+        '202':
+          description: Accepted and queued on Kafka transaction topic
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionIngestAck'
+        '422':
+          description: Schema violation or forbidden auth-secret field detected
+  /api/v1/fraud/alerts:
+    get:
+      operationId: listFraudAlerts
+      tags: [Fraud]
+      summary: Fetch prioritized fraud alert queue
+      description: Returns advisory fraud alerts scored by rule/ML pipelines for human analyst triage. Supports filtering by severity band, review status, and model version.
+      x-birap-release: R1
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Cursor
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 120 req/min per token
+      security:
+        - oauth2Bearer: [fraud:read]
+      parameters:
+        - name: risk_tier
+          in: query
+          required: false
+          description: "LOW | MEDIUM | HIGH | CRITICAL"
+          schema:
+            type: string
+            example: CRITICAL
+        - name: review_status
+          in: query
+          required: false
+          description: "OPEN | IN_REVIEW | ESCALATED | TRUE_POSITIVE | FALSE_POSITIVE"
+          schema:
+            type: string
+            example: OPEN
+        - name: cursor
+          in: query
+          required: false
+          description: Cursor for next page
+          schema:
+            type: string
+            example: eyJjcmVhdGVkX2F0IjoiMjAyNi0xMi0yMlQwOToxNDoyMloifQ==
+        - name: limit
+          in: query
+          required: false
+          description: Page size (default 25, max 100)
+          schema:
+            type: integer
+            example: 25
+      responses:
+        '200':
+          description: Prioritized advisory fraud alerts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FraudAlertPageResponse'
+  /api/v1/fraud/score:
+    post:
+      operationId: scoreTransactionFraud
+      tags: [Fraud]
+      summary: Compute real-time advisory fraud risk score
+      description: Synchronously enriches a transaction event with Redis/Feast velocity features (5m/1h/24h), evaluates active rules and the champion MLflow fraud model, and returns a normalized risk score with reason codes. Never blocks payments or freezes accounts.
+      x-birap-release: R1
+      x-birap-sla: p95 <= 2s
+      x-birap-pagination: None
+      x-birap-idempotency-required: true
+      x-birap-rate-limit: 1,500 req/sec peak capacity
+      security:
+        - oauth2Bearer: [fraud:score]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Transaction correlation key preventing duplicate alert writes
+          schema:
+            type: string
+            example: SCORE-TXN-20261222-UPI-99401822
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FraudScoreRequest'
+      responses:
+        '200':
+          description: Advisory fraud score with reason codes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FraudScoreResponse'
+  /api/v1/credit-risk/{id}:
+    get:
+      operationId: getCustomerCreditRisk
+      tags: [Credit Risk]
+      summary: "Retrieve borrower credit risk & EWS profile"
+      description: Returns decision-support credit exposure metrics including DPD history, IRAC asset classification, PD/LGD/EAD bands, and top SHAP risk drivers. Does not auto-approve or auto-reject loans.
+      x-birap-release: R2
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: None
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 120 req/min per token
+      security:
+        - oauth2Bearer: [credit:read]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Canonical customer_id
+          schema:
+            type: string
+            example: CUST-8F92A41C0029
+        - name: as_of_date
+          in: query
+          required: false
+          description: Historical snapshot date (YYYY-MM-DD)
+          schema:
+            type: string
+            example: 2026-12-21
+      responses:
+        '200':
+          description: Credit risk exposure and model attribution summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreditRiskProfileResponse'
+  /api/v1/aml/cases:
+    get:
+      operationId: listAmlCases
+      tags: [AML]
+      summary: List PMLA / AML investigation cases
+      description: Provides cursor-paginated access to AML monitoring cases generated by structuring, dormant-spike, and layering scenarios with linked FIU-IND filing classification.
+      x-birap-release: R3
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Cursor
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 60 req/min per token
+      security:
+        - oauth2Bearer: [aml:read]
+      parameters:
+        - name: case_status
+          in: query
+          required: false
+          description: "OPEN | INVESTIGATING | FIU_READY | FILED | CLOSED_NO_ACTION"
+          schema:
+            type: string
+            example: INVESTIGATING
+        - name: filing_type
+          in: query
+          required: false
+          description: "STR | CTR | NTR | CCR"
+          schema:
+            type: string
+            example: STR
+        - name: severity
+          in: query
+          required: false
+          description: "LOW | MEDIUM | HIGH | CRITICAL"
+          schema:
+            type: string
+            example: HIGH
+        - name: cursor
+          in: query
+          required: false
+          description: Pagination cursor
+          schema:
+            type: string
+      responses:
+        '200':
+          description: AML case queue records
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AmlCasePageResponse'
+  /api/v1/reconciliation/run:
+    post:
+      operationId: triggerReconciliationRun
+      tags: [Reconciliation]
+      summary: Trigger idempotent multi-rail reconciliation batch
+      description: Schedules or executes a 2-way/3-way CBS-vs-Switch reconciliation job for a given payment rail and business date.
+      x-birap-release: R2
+      x-birap-sla: p95 <= 500ms (async job dispatch)
+      x-birap-pagination: None
+      x-birap-idempotency-required: true
+      x-birap-rate-limit: 20 req/min per token
+      security:
+        - oauth2Bearer: [recon:run]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Prevents duplicate batch runs for same rail/date
+          schema:
+            type: string
+            example: RECON-UPI-2026-12-21-V1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconciliationRunRequest'
+      responses:
+        '202':
+          description: Reconciliation job queued for execution
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationRunAck'
+        '409':
+          description: Active run already exists for rail and date
+  /api/v1/reconciliation/results:
+    get:
+      operationId: listReconciliationResults
+      tags: [Reconciliation]
+      summary: Fetch reconciliation summary and break items
+      description: Returns match-rate summaries and cursor-paginated exception breaks (MISSING_CBS, MISSING_SWITCH, AMOUNT_MISMATCH, TIMING_BREAK) for finance operations.
+      x-birap-release: R2
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Cursor
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 120 req/min per token
+      security:
+        - oauth2Bearer: [recon:read]
+      parameters:
+        - name: run_id
+          in: query
+          required: false
+          description: Filter by reconciliation run_id
+          schema:
+            type: string
+            example: RUN-20261222-UPI-T1
+        - name: rail
+          in: query
+          required: false
+          description: "UPI | IMPS | NEFT | RTGS | CARD_POS | ATM"
+          schema:
+            type: string
+            example: UPI
+        - name: match_status
+          in: query
+          required: false
+          description: Filter break status
+          schema:
+            type: string
+            example: AMOUNT_MISMATCH
+        - name: business_date
+          in: query
+          required: false
+          description: YYYY-MM-DD
+          schema:
+            type: string
+            example: 2026-12-21
+      responses:
+        '200':
+          description: Reconciliation summary and exception rows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconciliationResultPageResponse'
+  /api/v1/data-quality:
+    get:
+      operationId: getDataQualityMetrics
+      tags: [Governance]
+      summary: Inspect Lakehouse data quality scorecards
+      description: Reports contract-driven DQ pass rates (completeness, validity, uniqueness, freshness) across Bronze, Silver, and Gold datasets plus quarantined record counts.
+      x-birap-release: R1
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Offset
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 60 req/min per token
+      security:
+        - oauth2Bearer: [dq:read]
+      parameters:
+        - name: layer
+          in: query
+          required: false
+          description: "Bronze | Silver | Gold"
+          schema:
+            type: string
+            example: Silver
+        - name: table_name
+          in: query
+          required: false
+          description: Specific Delta table filter
+          schema:
+            type: string
+            example: silver.fact_transaction
+        - name: page
+          in: query
+          required: false
+          description: 1-indexed offset page
+          schema:
+            type: integer
+            example: 1
+        - name: page_size
+          in: query
+          required: false
+          description: Items per page
+          schema:
+            type: integer
+            example: 25
+      responses:
+        '200':
+          description: DQ rule scores and quarantine metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataQualityPageResponse'
+  /api/v1/pipelines/status:
+    get:
+      operationId: getPipelinesStatus
+      tags: [Governance]
+      summary: "Inspect ingestion & ETL pipeline health"
+      description: Returns operational state, consumer lag, throughput (TPS), last successful watermark, and OpenLineage run reference for streaming and batch Lakehouse jobs.
+      x-birap-release: R1
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Offset
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 60 req/min per token
+      security:
+        - oauth2Bearer: [pipelines:read]
+      parameters:
+        - name: pipeline_type
+          in: query
+          required: false
+          description: "STREAMING | BATCH | RECON | ML_FEATURE"
+          schema:
+            type: string
+            example: STREAMING
+        - name: status
+          in: query
+          required: false
+          description: "HEALTHY | DEGRADED | FAILED"
+          schema:
+            type: string
+            example: HEALTHY
+      responses:
+        '200':
+          description: Pipeline health and SLA lag telemetry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PipelineStatusResponse'
+  /api/v1/models:
+    get:
+      operationId: listRegisteredModels
+      tags: [MLOps]
+      summary: "List MLflow-registered risk & analytics models"
+      description: Exposes governed model metadata synced from MLflow including version, domain, validation metrics (AUC-ROC), PSI drift score, stage, and Model Risk Committee approval.
+      x-birap-release: R3
+      x-birap-sla: p95 <= 500ms
+      x-birap-pagination: Offset
+      x-birap-idempotency-required: false
+      x-birap-rate-limit: 60 req/min per token
+      security:
+        - oauth2Bearer: [models:read]
+      parameters:
+        - name: model_domain
+          in: query
+          required: false
+          description: "FRAUD | CREDIT_RISK | AML | SEGMENTATION"
+          schema:
+            type: string
+            example: FRAUD
+        - name: lifecycle_stage
+          in: query
+          required: false
+          description: "STAGING | CHALLENGER | PRODUCTION | ARCHIVED"
+          schema:
+            type: string
+            example: PRODUCTION
+      responses:
+        '200':
+          description: Registered models and drift telemetry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelRegistryListResponse'
+components:
+  securitySchemes:
+    oauth2Bearer:
+      type: oauth2
+      description: Enterprise IdP OAuth 2.0 / OIDC JWT with mTLS sender-constrained tokens
+      flows:
+        clientCredentials:
+          tokenUrl: https://idp.internal.bank.in/oauth2/token
+          scopes:
+            aml:read: "Authorized scope for aml:read"
+            credit:read: "Authorized scope for credit:read"
+            customers:read: "Authorized scope for customers:read"
+            dq:read: "Authorized scope for dq:read"
+            fraud:read: "Authorized scope for fraud:read"
+            fraud:score: "Authorized scope for fraud:score"
+            models:read: "Authorized scope for models:read"
+            pipelines:read: "Authorized scope for pipelines:read"
+            recon:read: "Authorized scope for recon:read"
+            recon:run: "Authorized scope for recon:run"
+            txns:read: "Authorized scope for txns:read"
+            txns:write: "Authorized scope for txns:write"
+  schemas:
+    AmlCasePageResponse:
+      type: object
+      description: BIRAP-001 contract schema for AmlCasePageResponse
+    CreditRiskProfileResponse:
+      type: object
+      description: BIRAP-001 contract schema for CreditRiskProfileResponse
+    CustomerDetailResponse:
+      type: object
+      description: BIRAP-001 contract schema for CustomerDetailResponse
+    CustomerPageResponse:
+      type: object
+      description: BIRAP-001 contract schema for CustomerPageResponse
+    DataQualityPageResponse:
+      type: object
+      description: BIRAP-001 contract schema for DataQualityPageResponse
+    FraudAlertPageResponse:
+      type: object
+      description: BIRAP-001 contract schema for FraudAlertPageResponse
+    FraudScoreRequest:
+      type: object
+      description: BIRAP-001 contract schema for FraudScoreRequest
+    FraudScoreResponse:
+      type: object
+      description: BIRAP-001 contract schema for FraudScoreResponse
+    ModelRegistryListResponse:
+      type: object
+      description: BIRAP-001 contract schema for ModelRegistryListResponse
+    PipelineStatusResponse:
+      type: object
+      description: BIRAP-001 contract schema for PipelineStatusResponse
+    ReconciliationResultPageResponse:
+      type: object
+      description: BIRAP-001 contract schema for ReconciliationResultPageResponse
+    ReconciliationRunAck:
+      type: object
+      description: BIRAP-001 contract schema for ReconciliationRunAck
+    ReconciliationRunRequest:
+      type: object
+      description: BIRAP-001 contract schema for ReconciliationRunRequest
+    TransactionEventIngestRequest:
+      type: object
+      description: BIRAP-001 contract schema for TransactionEventIngestRequest
+    TransactionIngestAck:
+      type: object
+      description: BIRAP-001 contract schema for TransactionIngestAck
+    TransactionPageResponse:
+      type: object
+      description: BIRAP-001 contract schema for TransactionPageResponse
